@@ -13,7 +13,7 @@ use ratatui::{
 };
 use std::{
     io::{self, Stdout},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::mpsc::{self, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
