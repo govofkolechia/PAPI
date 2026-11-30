@@ -42,7 +42,7 @@ impl ResourceManager {
             min_available_ram_bytes: 4 * GIB,
             // Resume only after memory recovers above 4.5 GiB.
             resume_available_ram_bytes: 4 * GIB + 512 * 1024 * 1024,
-            background_learning_allowed: true,
+            background_learning_allowed: false,
             previous_cpu: None,
         }
     }
@@ -63,9 +63,9 @@ impl ResourceManager {
 
     /// Update background workload permission based on available RAM.
     pub fn update_background_policy(&mut self, available_ram_bytes: u64) {
-        if available_ram_bytes < self.min_available_ram_bytes {
+        if available_ram_bytes <= self.min_available_ram_bytes {
             self.background_learning_allowed = false;
-        } else if available_ram_bytes >= self.resume_available_ram_bytes {
+        } else if available_ram_bytes > self.resume_available_ram_bytes {
             self.background_learning_allowed = true;
         }
     }
@@ -228,6 +228,21 @@ MemAvailable:   12000000 kB
     }
 
     #[test]
+    fn background_learning_starts_paused() {
+        let manager = ResourceManager::new();
+        assert!(!manager.background_learning_allowed());
+    }
+
+    #[test]
+    fn pauses_background_learning_at_reserve() {
+        let mut manager = ResourceManager::new();
+
+        manager.update_background_policy(4 * 1024 * 1024 * 1024);
+
+        assert!(!manager.background_learning_allowed());
+    }
+
+    #[test]
     fn pauses_background_learning_below_reserve() {
         let mut manager = ResourceManager::new();
 
@@ -247,8 +262,11 @@ MemAvailable:   12000000 kB
         manager.update_background_policy(4 * 1024 * 1024 * 1024 + 256 * 1024 * 1024);
         assert!(!manager.background_learning_allowed());
 
-        // 4.5 GiB permits background work again.
+        // Exactly 4.5 GiB is still paused; recovery must be strictly above it.
         manager.update_background_policy(4 * 1024 * 1024 * 1024 + 512 * 1024 * 1024);
+        assert!(!manager.background_learning_allowed());
+
+        manager.update_background_policy(4 * 1024 * 1024 * 1024 + 512 * 1024 * 1024 + 1);
         assert!(manager.background_learning_allowed());
     }
 }
