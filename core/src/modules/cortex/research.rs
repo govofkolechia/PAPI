@@ -24,8 +24,14 @@ pub struct ResearchResult {
     pub url: String,
 }
 
-/// Performs bounded web searches for Cortex. This module discovers sources;
-/// page retrieval and claim extraction are handled by later research stages.
+/// A discovered source paired with its retrieved, cleaned page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchedSource {
+    pub discovered: ResearchResult,
+    pub page: RetrievedPage,
+}
+
+/// Performs bounded web searches and page retrieval for Cortex.
 #[derive(Debug, Clone)]
 pub struct WebResearchProvider {
     client: Client,
@@ -108,6 +114,44 @@ impl WebResearchProvider {
                 .unwrap_or(0),
             text,
         })
+    }
+
+    /// Discover sources, then retrieve the requested number of usable pages.
+    ///
+    /// Individual page failures do not discard other successful sources. The
+    /// number of fetches is capped to keep a single research pass predictable.
+    pub fn search_and_fetch(
+        &self,
+        query: &str,
+        max_pages: usize,
+    ) -> Result<Vec<ResearchedSource>, String> {
+        if !(1..=5).contains(&max_pages) {
+            return Err("Cortex research fetch count must be between 1 and 5.".into());
+        }
+
+        let discovered = self.search(query)?;
+        let mut fetched = Vec::new();
+        let mut failures = Vec::new();
+
+        for result in discovered.into_iter().take(max_pages) {
+            match self.fetch_page(&result.url) {
+                Ok(page) => fetched.push(ResearchedSource {
+                    discovered: result,
+                    page,
+                }),
+                Err(error) => failures.push(error),
+            }
+        }
+
+        if fetched.is_empty() {
+            return Err(if failures.is_empty() {
+                "Cortex could not retrieve any discovered sources.".into()
+            } else {
+                format!("Cortex could not retrieve discovered sources: {}", failures.join("; "))
+            });
+        }
+
+        Ok(fetched)
     }
 
     /// Search the public web and return up to ten external HTTP(S) sources.
@@ -404,6 +448,14 @@ fn decode_entities(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_search_and_fetch_limits_before_network_access() {
+        let provider = WebResearchProvider::new();
+        assert!(provider.search_and_fetch("valid query", 0).is_err());
+        assert!(provider.search_and_fetch("valid query", 6).is_err());
+        assert!(provider.search_and_fetch("", 1).is_err());
+    }
 
     #[test]
     fn extracts_title_text_and_canonical_url() {
