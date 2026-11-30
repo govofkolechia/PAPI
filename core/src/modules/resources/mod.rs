@@ -271,6 +271,30 @@ MemAvailable:   12000000 kB
     }
 
     #[test]
+    fn applies_monitor_snapshot_and_recomputes_background_permission() {
+        let mut manager = ResourceManager::new();
+        let snapshot = ResourceSnapshot {
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            available_ram_bytes: 5 * 1024 * 1024 * 1024,
+            used_ram_bytes: 11 * 1024 * 1024 * 1024,
+            cpu_usage_percent: Some(10.0),
+            internet_available: true,
+            // The manager must derive this value from its own thresholds.
+            background_learning_allowed: false,
+        };
+
+        manager.apply_snapshot(&snapshot);
+        assert!(manager.background_learning_allowed());
+
+        let low_memory = ResourceSnapshot {
+            available_ram_bytes: 4 * 1024 * 1024 * 1024,
+            ..snapshot
+        };
+        manager.apply_snapshot(&low_memory);
+        assert!(!manager.background_learning_allowed());
+    }
+
+    #[test]
     fn background_learning_starts_paused() {
         let manager = ResourceManager::new();
         assert!(!manager.background_learning_allowed());
