@@ -689,6 +689,45 @@ mod tests {
     }
 
     #[test]
+    fn saves_structured_knowledge_and_readable_topic_file() {
+        let temp = TestDirectory::new();
+        let mut cortex = CortexManager::open(&temp.0).unwrap();
+        cortex.record_interest("rust", "ownership").unwrap();
+
+        let document = KnowledgeDocument::new(
+            "rust",
+            "ownership",
+            "Ownership is Rust's system for managing memory.",
+            vec![knowledge::KnowledgeClaim {
+                text: "Each value has one owner at a time.".into(),
+                confidence: 0.98,
+                source_indices: vec![0],
+            }],
+            vec![knowledge::KnowledgeSource {
+                title: "The Rust Programming Language".into(),
+                url: "https://doc.rust-lang.org/book/".into(),
+                accessed_unix: 1_700_000_000,
+            }],
+        )
+        .unwrap();
+
+        cortex.save_knowledge(&document).unwrap();
+
+        let loaded = cortex.load_knowledge("rust", "ownership").unwrap();
+        assert_eq!(loaded, document);
+
+        let readable = fs::read_to_string(cortex.knowledge_path("rust", "ownership").unwrap())
+            .unwrap();
+        assert!(readable.contains("Ownership is Rust's system"));
+        assert!(readable.contains("https://doc.rust-lang.org/book/"));
+
+        assert!(cortex
+            .knowledge_document_path("rust", "ownership")
+            .unwrap()
+            .exists());
+    }
+
+    #[test]
     fn rejects_unsafe_names() {
         assert!(normalize_name("../outside").is_err());
         assert!(normalize_name("").is_err());
