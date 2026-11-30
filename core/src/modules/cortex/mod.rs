@@ -623,6 +623,32 @@ mod tests {
     }
 
     #[test]
+    fn record_interest_queues_research_and_preserves_it_after_reopening() {
+        let temp = TestDirectory::new();
+
+        {
+            let cortex = CortexManager::open(&temp.0).unwrap();
+            cortex.record_interest("Rust", "Ownership").unwrap();
+
+            assert_eq!(cortex.pending_research_count(), 1);
+            assert_eq!(cortex.next_research_task(false, false), None);
+            assert_eq!(cortex.next_research_task(true, true), None);
+
+            let task = cortex.next_research_task(true, false).unwrap();
+            assert_eq!(task.subject, "rust");
+            assert_eq!(task.topic, "ownership");
+        }
+
+        let mut cortex = CortexManager::open(&temp.0).unwrap();
+        assert_eq!(cortex.pending_research_count(), 1);
+
+        assert!(cortex
+            .complete_research_task("rust", "ownership")
+            .unwrap());
+        assert_eq!(cortex.pending_research_count(), 0);
+    }
+
+    #[test]
     fn rejects_unsafe_names() {
         assert!(normalize_name("../outside").is_err());
         assert!(normalize_name("").is_err());
