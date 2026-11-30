@@ -233,7 +233,8 @@ impl PapiCore {
         topic: &str,
         sources: &[cortex::research::ResearchedSource],
     ) -> Result<cortex::knowledge::KnowledgeDocument, String> {
-        let claims = self.extract_cortex_claims(topic, sources)?;
+        let extraction_topic = format!("{subject}: {topic}");
+        let claims = self.extract_cortex_claims(&extraction_topic, sources)?;
         if claims.is_empty() {
             return Err("Cortex found no validated claims; the research task remains queued.".into());
         }
