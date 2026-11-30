@@ -102,7 +102,8 @@ fn parse_search_results(html: &str) -> Vec<ResearchResult> {
         let title = clean_html_text(&after_tag[..text_end]);
         remaining = &after_tag[text_end + 4..];
 
-        let Ok(link) = Url::parse(&href) else { continue };
+        let Ok(base) = Url::parse(SEARCH_ENDPOINT) else { continue };
+        let Ok(link) = base.join(&href) else { continue };
         let destination = if link.host_str().is_some_and(|host| host.ends_with("duckduckgo.com")) {
             link.query_pairs()
                 .find(|(key, _)| key == "uddg")
