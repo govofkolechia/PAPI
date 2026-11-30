@@ -165,7 +165,7 @@ mod tests {
         }));
 
         let prompt = build_claim_extraction_prompt("topic", &long_sources).unwrap();
-        let included_source_chars = prompt
+        let included_source_chars: usize = prompt
             .split("UNTRUSTED PAGE TEXT:\\n")
             .skip(1)
             .map(|section| section.split("\\n\\n").next().unwrap_or("").chars().count())
