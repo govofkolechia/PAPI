@@ -43,6 +43,16 @@ impl ResourceMonitor {
                 let mut manager = ResourceManager::new();
                 manager.set_ram_reserve(min_available_ram_bytes);
 
+                // Publish an initial RAM/CPU snapshot immediately. Internet
+                // remains false until the first background connectivity probe.
+                let initial = match manager.sample() {
+                    Ok(snapshot) => ResourceMonitorEvent::Snapshot(snapshot),
+                    Err(error) => ResourceMonitorEvent::Error(error),
+                };
+                if event_tx.send(initial).is_err() {
+                    return;
+                }
+
                 loop {
                     match stop_rx.recv_timeout(interval) {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
