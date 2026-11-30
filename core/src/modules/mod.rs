@@ -196,6 +196,27 @@ impl PapiCore {
         self.cortex.complete_research_task(subject, topic)
     }
 
+    /// Ask the configured local Assistant model to extract source-linked claims.
+    ///
+    /// This method does not perform web requests or persist knowledge. The caller
+    /// is responsible for scheduling it while background work is permitted.
+    pub fn extract_cortex_claims(
+        &mut self,
+        topic: &str,
+        sources: &[cortex::research::ResearchedSource],
+    ) -> Result<Vec<cortex::claim_extractor::ExtractedClaim>, String> {
+        let prompt = cortex::claim_extractor::build_claim_extraction_prompt(topic, sources)?;
+
+        let model_id = self
+            .orchestrator
+            .model_for(Department::Assistant)
+            .cloned()
+            .ok_or_else(|| "PAPI Assistant has not been configured.".to_string())?;
+
+        let response = self.chat(&model_id, &prompt)?;
+        cortex::claim_extractor::parse_extracted_claims(&response, sources)
+    }
+
     /// Shut down managed models and stop PAPI Core.
     pub fn shutdown(&mut self) -> Result<(), String> {
         self.system.set_state(SystemState::ShuttingDown);
@@ -329,6 +350,31 @@ mod tests {
         assert!(!response.trim().is_empty());
 
         core.stop_model(&id).unwrap();
+    }
+
+    #[test]
+    fn cortex_claim_extraction_requires_configured_assistant() {
+        use crate::modules::cortex::research::{ResearchResult, ResearchedSource, RetrievedPage};
+
+        let mut core = PapiCore::new();
+        let source = ResearchedSource {
+            discovered: ResearchResult {
+                title: "Example".into(),
+                url: "https://example.com/topic".into(),
+            },
+            page: RetrievedPage {
+                title: "Example".into(),
+                canonical_url: "https://example.com/topic".into(),
+                retrieved_unix: 1,
+                text: "A source-backed fact.".into(),
+            },
+        };
+
+        let error = core
+            .extract_cortex_claims("topic", &[source])
+            .unwrap_err();
+
+        assert!(error.contains("PAPI Assistant has not been configured"));
     }
 
     #[test]
