@@ -163,8 +163,24 @@ fn validate_public_url(url: &Url) -> Result<(), String> {
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         let is_public = match ip {
-            std::net::IpAddr::V4(ip) => ip.is_global(),
-            std::net::IpAddr::V6(ip) => ip.is_global(),
+            std::net::IpAddr::V4(ip) => {
+                !ip.is_private()
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+                    && ip.octets()[0] != 0
+                    && ip.octets()[0] != 100
+                        || (ip.octets()[0] == 100 && !(64..=127).contains(&ip.octets()[1]))
+            }
+            std::net::IpAddr::V6(ip) => {
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_unique_local()
+                    && !ip.is_unicast_link_local()
+            }
         };
         if !is_public {
             return Err("Cortex refuses non-public IP addresses.".into());
@@ -202,7 +218,6 @@ fn extract_element(input: &str, tag: &str) -> Option<String> {
 
 fn extract_canonical(input: &str) -> Option<String> {
     let lower = input.to_ascii_lowercase();
-    let mut rest = input;
     let mut offset = 0;
     while let Some(index) = lower[offset..].find("<link") {
         let start = offset + index;
@@ -215,8 +230,6 @@ fn extract_canonical(input: &str) -> Option<String> {
         }
         offset = start + end + 1;
         if offset >= input.len() { break; }
-        rest = &input[offset..];
-        let _ = rest;
     }
     None
 }
