@@ -1,6 +1,8 @@
 pub mod classifier;
+pub mod knowledge;
 pub mod scheduler;
 
+use knowledge::KnowledgeDocument;
 use scheduler::{ResearchScheduler, ResearchTask};
 
 use std::{
@@ -143,6 +145,44 @@ impl CortexManager {
         let topic = normalize_name(topic)?;
 
         Ok(self.data_dir()?.join(subject).join(format!("{topic}.txt")))
+    }
+
+    /// Get the path for a topic's structured knowledge document.
+    pub fn knowledge_document_path(
+        &self,
+        subject: &str,
+        topic: &str,
+    ) -> Result<PathBuf, String> {
+        let subject = normalize_name(subject)?;
+        let topic = normalize_name(topic)?;
+
+        Ok(self
+            .data_dir()?
+            .join(subject)
+            .join(format!("{topic}.knowledge.json")))
+    }
+
+    /// Save validated structured knowledge and its readable text view.
+    pub fn save_knowledge(&self, document: &KnowledgeDocument) -> Result<(), String> {
+        let subject = normalize_name(&document.subject)?;
+        let topic = normalize_name(&document.topic)?;
+
+        if subject != document.subject || topic != document.topic {
+            return Err("Knowledge document names must use normalized Cortex names.".into());
+        }
+
+        let path = self.knowledge_document_path(&subject, &topic)?;
+        knowledge::save_document(path, document)
+    }
+
+    /// Load and validate a topic's structured knowledge document.
+    pub fn load_knowledge(
+        &self,
+        subject: &str,
+        topic: &str,
+    ) -> Result<KnowledgeDocument, String> {
+        let path = self.knowledge_document_path(subject, topic)?;
+        knowledge::load_document(path)
     }
 
     /// Resolve a stored PAPI-root-relative link safely.
