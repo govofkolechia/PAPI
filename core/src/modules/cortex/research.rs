@@ -207,14 +207,21 @@ fn validate_public_url(url: &Url) -> Result<(), String> {
         return Err("Cortex source URL has no host.".into());
     };
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if host_lower == "localhost" || !host_lower.contains('.') {
-        return Err("Cortex refuses local or single-label hostnames.".into());
-    }
-
     if let Ok(ip) = host.parse::<IpAddr>() {
         if !is_public_ip(ip) {
             return Err("Cortex refuses non-public IP addresses.".into());
         }
+    } else if host_lower == "localhost" || !host_lower.contains('.') {
+        return Err("Cortex refuses local or single-label hostnames.".into());
+    }
+
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Cortex refuses source URLs containing embedded credentials.".into());
+    }
+
+    let expected_port = if url.scheme() == "https" { 443 } else { 80 };
+    if url.port_or_known_default() != Some(expected_port) {
+        return Err("Cortex source URLs must use the standard HTTP or HTTPS port.".into());
     }
 
     Ok(())
@@ -549,6 +556,22 @@ mod tests {
         assert!(validate_public_url(&Url::parse("http://localhost/page").unwrap()).is_err());
         assert!(validate_public_url(&Url::parse("http://127.0.0.1/page").unwrap()).is_err());
         assert!(validate_public_url(&Url::parse("file:///etc/passwd").unwrap()).is_err());
+    }
+
+    #[test]
+    fn rejects_credentials_and_nonstandard_ports() {
+        assert!(validate_public_url(&Url::parse("https://user:pass@example.com/").unwrap()).is_err());
+        assert!(validate_public_url(&Url::parse("https://example.com:8443/").unwrap()).is_err());
+        assert!(validate_public_url(&Url::parse("http://example.com:8080/").unwrap()).is_err());
+        assert!(validate_public_url(&Url::parse("https://example.com/").unwrap()).is_ok());
+        assert!(validate_public_url(&Url::parse("http://example.com/").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn accepts_public_ipv6_url_literals() {
+        assert!(validate_public_url(
+            &Url::parse("https://[2606:4700:4700::1111]/").unwrap()
+        ).is_ok());
     }
 
     #[test]
