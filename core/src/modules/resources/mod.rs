@@ -1,3 +1,6 @@
+pub mod network;
+
+use network::NetworkMonitor;
 use std::fs;
 use std::path::Path;
 
@@ -8,6 +11,7 @@ pub struct ResourceSnapshot {
     pub available_ram_bytes: u64,
     pub used_ram_bytes: u64,
     pub cpu_usage_percent: Option<f32>,
+    pub internet_available: bool,
     pub background_learning_allowed: bool,
 }
 
@@ -24,6 +28,9 @@ pub struct ResourceManager {
     min_available_ram_bytes: u64,
     resume_available_ram_bytes: u64,
     background_learning_allowed: bool,
+    ram_allows_background: bool,
+    internet_available: bool,
+    network_monitor: NetworkMonitor,
     previous_cpu: Option<CpuCounters>,
 }
 
@@ -43,6 +50,9 @@ impl ResourceManager {
             // Resume only after memory recovers above 4.5 GiB.
             resume_available_ram_bytes: 4 * GIB + 512 * 1024 * 1024,
             background_learning_allowed: false,
+            ram_allows_background: false,
+            internet_available: false,
+            network_monitor: NetworkMonitor::new(),
             previous_cpu: None,
         }
     }
@@ -61,13 +71,35 @@ impl ResourceManager {
         self.background_learning_allowed
     }
 
-    /// Update background workload permission based on available RAM.
+    /// Update the RAM side of the background-work policy.
     pub fn update_background_policy(&mut self, available_ram_bytes: u64) {
         if available_ram_bytes <= self.min_available_ram_bytes {
-            self.background_learning_allowed = false;
+            self.ram_allows_background = false;
         } else if available_ram_bytes > self.resume_available_ram_bytes {
-            self.background_learning_allowed = true;
+            self.ram_allows_background = true;
         }
+
+        self.refresh_background_permission();
+    }
+
+    /// Probe internet connectivity and update the combined background policy.
+    ///
+    /// This performs a short network request, so callers should not run it
+    /// on the interactive rendering path.
+    pub fn refresh_network_status(&mut self) -> bool {
+        self.internet_available = self.network_monitor.is_internet_available();
+        self.refresh_background_permission();
+        self.internet_available
+    }
+
+    /// Whether the most recent connectivity probe found internet access.
+    pub fn internet_available(&self) -> bool {
+        self.internet_available
+    }
+
+    fn refresh_background_permission(&mut self) {
+        self.background_learning_allowed =
+            self.ram_allows_background && self.internet_available;
     }
 
     /// Read current Linux system resource usage.
@@ -88,6 +120,7 @@ impl ResourceManager {
             available_ram_bytes: memory.available,
             used_ram_bytes: memory.total.saturating_sub(memory.available),
             cpu_usage_percent,
+            internet_available: self.internet_available,
             background_learning_allowed: self.background_learning_allowed,
         })
     }
@@ -248,6 +281,34 @@ MemAvailable:   12000000 kB
 
         manager.update_background_policy(3 * 1024 * 1024 * 1024);
 
+        assert!(!manager.background_learning_allowed());
+    }
+
+    #[test]
+    fn background_learning_requires_internet_and_sufficient_ram() {
+        let mut manager = ResourceManager::new();
+
+        manager.update_background_policy(5 * 1024 * 1024 * 1024);
+        assert!(!manager.background_learning_allowed());
+
+        manager.internet_available = true;
+        manager.refresh_background_permission();
+        assert!(manager.background_learning_allowed());
+
+        manager.internet_available = false;
+        manager.refresh_background_permission();
+        assert!(!manager.background_learning_allowed());
+    }
+
+    #[test]
+    fn losing_ram_reserve_pauses_background_learning_even_when_online() {
+        let mut manager = ResourceManager::new();
+
+        manager.internet_available = true;
+        manager.update_background_policy(5 * 1024 * 1024 * 1024);
+        assert!(manager.background_learning_allowed());
+
+        manager.update_background_policy(4 * 1024 * 1024 * 1024);
         assert!(!manager.background_learning_allowed());
     }
 
