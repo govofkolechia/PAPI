@@ -176,9 +176,17 @@ fn current_unix_time() -> u64 {
 }
 
 fn readable_path(json_path: &Path) -> PathBuf {
-    let mut path = json_path.to_path_buf();
-    path.set_extension("txt");
-    path
+    let Some(file_name) = json_path.file_name().and_then(|name| name.to_str()) else {
+        let mut path = json_path.to_path_buf();
+        path.set_extension("txt");
+        return path;
+    };
+
+    let stem = file_name
+        .strip_suffix(".knowledge.json")
+        .unwrap_or(file_name);
+
+    json_path.with_file_name(format!("{stem}.txt"))
 }
 
 fn temporary_path(path: &Path) -> PathBuf {
