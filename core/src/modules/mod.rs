@@ -219,7 +219,49 @@ impl PapiCore {
             .ok_or_else(|| "PAPI Assistant has not been configured.".to_string())?;
 
         let response = self.chat(&model_id, &prompt)?;
-        cortex::claim_extractor::parse_extracted_claims(&response, sources)
+        let prompt_chars = prompt.chars().count();
+        let response_chars = response.chars().count();
+        let source_summary = sources
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(index, source)| {
+                let title: String = source
+                    .page
+                    .title
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .take(80)
+                    .collect();
+                let url: String = source
+                    .page
+                    .canonical_url
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .take(160)
+                    .collect();
+                format!(
+                    "#{index} \"{title}\" <{url}> ({} page-text chars)",
+                    source.page.text.chars().count()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        let claims = cortex::claim_extractor::parse_extracted_claims(&response, sources)
+            .map_err(|error| {
+                format!(
+                    "{error} [Cortex diagnostics: prompt {prompt_chars} chars; model response {response_chars} chars; sources: {source_summary}]"
+                )
+            })?;
+
+        if claims.is_empty() {
+            return Err(format!(
+                "Model returned an empty claims array [Cortex diagnostics: prompt {prompt_chars} chars; model response {response_chars} chars; sources: {source_summary}]"
+            ));
+        }
+
+        Ok(claims)
     }
 
     /// Extract claims from retrieved Cortex sources, persist the knowledge document,
