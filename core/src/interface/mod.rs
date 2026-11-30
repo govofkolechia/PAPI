@@ -88,6 +88,7 @@ fn run_interface(
     let mut input = String::new();
     let mut scroll: u16 = 0;
     let mut status = "ONLINE";
+    let mut status_detail: Option<String> = None;
     let worker = CortexResearchWorker::new();
     let (fetch_tx, fetch_rx) = mpsc::sync_channel(1);
     let mut fetch_in_progress = false;
@@ -101,7 +102,9 @@ fn run_interface(
                 Ok(ResourceMonitorEvent::Snapshot(snapshot)) => {
                     papi.apply_resource_snapshot(&snapshot);
                 }
-                Ok(ResourceMonitorEvent::Error(_)) => {}
+                Ok(ResourceMonitorEvent::Error(error)) => {
+                    status_detail = Some(format!("Resource monitor: {error}"));
+                }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
@@ -112,16 +115,19 @@ fn run_interface(
                     fetch_in_progress = false;
                     fetched_ready = Some(fetched);
                     status = "RESEARCH READY";
+                    status_detail = None;
                 }
-                Ok(Err(_)) => {
+                Ok(Err(error)) => {
                     fetch_in_progress = false;
                     retry_after = Some(Instant::now() + Duration::from_secs(60));
                     status = "RESEARCH PAUSED";
+                    status_detail = Some(format!("Research fetch failed: {error}"));
                 }
                 Err(TryRecvError::Disconnected) => {
                     fetch_in_progress = false;
                     retry_after = Some(Instant::now() + Duration::from_secs(60));
                     status = "RESEARCH PAUSED";
+                    status_detail = Some("Research worker stopped before returning a result.".into());
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -138,19 +144,26 @@ fn run_interface(
                 status = "RESEARCHING";
                 let outcome = worker.persist_fetched(papi, fetched, false);
                 match outcome {
-                    ResearchWorkerOutcome::Completed { .. } => {
+                    ResearchWorkerOutcome::Completed { subject, topic, source_count, claim_count } => {
                         retry_after = None;
                         status = "ONLINE";
+                        status_detail = Some(format!(
+                            "Cortex saved {claim_count} claims about {subject}/{topic} from {source_count} sources."
+                        ));
                     }
-                    ResearchWorkerOutcome::Failed { .. } => {
+                    ResearchWorkerOutcome::Failed { subject, topic, error } => {
                         retry_after = Some(Instant::now() + Duration::from_secs(60));
                         status = "RESEARCH PAUSED";
+                        status_detail = Some(format!(
+                            "Cortex could not save {subject}/{topic}: {error}"
+                        ));
                     }
                     ResearchWorkerOutcome::Paused => {
                         // The queue entry remains persistent; the next pass
                         // can fetch it again after the resource gate recovers.
                         retry_after = Some(Instant::now() + Duration::from_secs(5));
                         status = "ONLINE";
+                        status_detail = Some("Research paused because resources became unavailable.".into());
                     }
                     ResearchWorkerOutcome::Idle => {
                         status = "ONLINE";
@@ -176,7 +189,7 @@ fn run_interface(
             }
         }
 
-        draw_interface(terminal, &messages, &input, scroll, status)?;
+        draw_interface(terminal, &messages, &input, scroll, status, status_detail.as_deref())?;
 
         if !event::poll(Duration::from_millis(100))? {
             continue;
@@ -224,7 +237,7 @@ fn run_interface(
                 scroll = 0;
                 status = "THINKING";
 
-                draw_interface(terminal, &messages, &input, scroll, status)?;
+                draw_interface(terminal, &messages, &input, scroll, status, status_detail.as_deref())?;
 
                 match papi.ask(&prompt) {
                     Ok(response) => {
@@ -237,7 +250,7 @@ fn run_interface(
                         status = "WRITING";
 
                         // Draw the empty message.
-                        draw_interface(terminal, &messages, &input, scroll, status)?;
+                        draw_interface(terminal, &messages, &input, scroll, status, status_detail.as_deref())?;
 
                         // Reveal the response character by character.
                         let characters: Vec<char> = response.chars().collect();
@@ -247,7 +260,7 @@ fn run_interface(
                                 message.content.extend(chunk);
                             }
 
-                            draw_interface(terminal, &messages, &input, scroll, status)?;
+                            draw_interface(terminal, &messages, &input, scroll, status, status_detail.as_deref())?;
 
                             std::thread::sleep(Duration::from_millis(5));
                         }
@@ -293,6 +306,7 @@ fn draw_interface(
     input: &str,
     scroll: u16,
     status: &str,
+    status_detail: Option<&str>,
 ) -> io::Result<()> {
     terminal.draw(|frame| {
         let area = frame.area();
@@ -303,7 +317,7 @@ fn draw_interface(
                 Constraint::Length(9),
                 Constraint::Min(5),
                 Constraint::Length(3),
-                Constraint::Length(1),
+                Constraint::Length(2),
             ])
             .split(area);
 
@@ -438,7 +452,15 @@ fn draw_interface(
             ),
         ]);
 
-        frame.render_widget(Paragraph::new(status_line), layout[3]);
+        let detail_line = status_detail.unwrap_or("Ready for your next instruction.");
+        let footer = Paragraph::new(vec![
+            status_line,
+            Line::from(Span::styled(
+                format!("   {detail_line}"),
+                Style::default().fg(if status_detail.is_some() { Color::Yellow } else { Color::DarkGray }),
+            )),
+        ]).wrap(Wrap { trim: true });
+        frame.render_widget(footer, layout[3]);
     })?;
 
     Ok(())
