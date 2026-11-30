@@ -217,6 +217,65 @@ impl PapiCore {
         cortex::claim_extractor::parse_extracted_claims(&response, sources)
     }
 
+    /// Extract claims from retrieved Cortex sources, persist the knowledge document,
+    /// and complete the matching research task only after persistence succeeds.
+    ///
+    /// Page discovery and retrieval are deliberately separate so callers can
+    /// enforce the background-work policy before performing network requests.
+    pub fn save_cortex_research(
+        &mut self,
+        subject: &str,
+        topic: &str,
+        sources: &[cortex::research::ResearchedSource],
+    ) -> Result<cortex::knowledge::KnowledgeDocument, String> {
+        let claims = self.extract_cortex_claims(topic, sources)?;
+        if claims.is_empty() {
+            return Err("Cortex found no validated claims; the research task remains queued.".into());
+        }
+
+        let knowledge_sources = sources
+            .iter()
+            .map(|source| cortex::knowledge::KnowledgeSource {
+                title: if source.page.title.trim().is_empty() {
+                    source.discovered.title.clone()
+                } else {
+                    source.page.title.clone()
+                },
+                url: source.page.canonical_url.clone(),
+                accessed_unix: source.page.retrieved_unix,
+            })
+            .collect::<Vec<_>>();
+
+        let knowledge_claims = claims
+            .into_iter()
+            .map(|claim| cortex::knowledge::KnowledgeClaim {
+                text: claim.text,
+                confidence: claim.confidence,
+                source_indices: vec![claim.source_index],
+            })
+            .collect::<Vec<_>>();
+
+        let summary = format!(
+            "Research produced {} validated claims from {} retrieved sources for '{}'.",
+            knowledge_claims.len(),
+            knowledge_sources.len(),
+            topic
+        );
+
+        let document = cortex::knowledge::KnowledgeDocument::new(
+            subject,
+            topic,
+            summary,
+            knowledge_claims,
+            knowledge_sources,
+        )?;
+
+        self.cortex.save_knowledge(&document)?;
+        self.complete_cortex_research_task(subject, topic)?;
+
+        Ok(document)
+    }
+
     /// Shut down managed models and stop PAPI Core.
     pub fn shutdown(&mut self) -> Result<(), String> {
         self.system.set_state(SystemState::ShuttingDown);
