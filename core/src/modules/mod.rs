@@ -176,6 +176,26 @@ impl PapiCore {
         self.resources.refresh_network_status()
     }
 
+    /// Get one queued Cortex task when resources permit and the user is idle.
+    pub fn next_cortex_research_task(
+        &self,
+        user_conversation_active: bool,
+    ) -> Option<cortex::scheduler::ResearchTask> {
+        self.cortex.next_research_task(
+            self.resources.background_learning_allowed(),
+            user_conversation_active,
+        )
+    }
+
+    /// Mark a Cortex research task complete after saving its findings.
+    pub fn complete_cortex_research_task(
+        &mut self,
+        subject: &str,
+        topic: &str,
+    ) -> Result<bool, String> {
+        self.cortex.complete_research_task(subject, topic)
+    }
+
     /// Shut down managed models and stop PAPI Core.
     pub fn shutdown(&mut self) -> Result<(), String> {
         self.system.set_state(SystemState::ShuttingDown);
