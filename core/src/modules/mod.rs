@@ -171,6 +171,11 @@ impl PapiCore {
         self.resources.sample()
     }
 
+    /// Refresh internet connectivity for the background-work policy.
+    pub fn refresh_network_status(&mut self) -> bool {
+        self.resources.refresh_network_status()
+    }
+
     /// Shut down managed models and stop PAPI Core.
     pub fn shutdown(&mut self) -> Result<(), String> {
         self.system.set_state(SystemState::ShuttingDown);
