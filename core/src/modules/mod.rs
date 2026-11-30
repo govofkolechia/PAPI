@@ -171,6 +171,11 @@ impl PapiCore {
         self.resources.sample()
     }
 
+    /// Apply a snapshot received from the independent resource monitor.
+    pub fn apply_resource_snapshot(&mut self, snapshot: &ResourceSnapshot) {
+        self.resources.apply_snapshot(snapshot);
+    }
+
     /// Refresh internet connectivity for the background-work policy.
     pub fn refresh_network_status(&mut self) -> bool {
         self.resources.refresh_network_status()
