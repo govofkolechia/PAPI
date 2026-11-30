@@ -1,3 +1,4 @@
+pub mod claim_extractor;
 pub mod classifier;
 pub mod knowledge;
 pub mod research;
