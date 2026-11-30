@@ -16,6 +16,7 @@ use std::{
     sync::mpsc::{self, TryRecvError},
     thread,
     time::{Duration, Instant},
+    sync::OnceLock,
 };
 use syntect::{
     easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet, util::LinesWithEndings,
@@ -42,6 +43,7 @@ impl Drop for TerminalGuard {
 struct Message {
     from_user: bool,
     content: String,
+    rendered: Vec<Line<'static>>,
 }
 
 pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
@@ -83,6 +85,7 @@ fn run_interface(
     let mut messages = vec![Message {
         from_user: false,
         content: "Hello. PAPI Assistant is online. What shall we work on?".into(),
+        rendered: render_markdown("Hello. PAPI Assistant is online. What shall we work on?"),
     }];
 
     let mut input = String::new();
@@ -231,6 +234,7 @@ fn run_interface(
                 messages.push(Message {
                     from_user: true,
                     content: prompt.clone(),
+                    rendered: render_markdown(&prompt),
                 });
 
                 input.clear();
@@ -245,6 +249,7 @@ fn run_interface(
                         messages.push(Message {
                             from_user: false,
                             content: String::new(),
+                            rendered: Vec::new(),
                         });
 
                         status = "WRITING";
@@ -255,14 +260,16 @@ fn run_interface(
                         // Reveal the response character by character.
                         let characters: Vec<char> = response.chars().collect();
 
-                        for chunk in characters.chunks(4) {
+                        // Batch updates: avoid a full terminal redraw for every few characters.
+                        for chunk in characters.chunks(48) {
                             if let Some(message) = messages.last_mut() {
                                 message.content.extend(chunk);
+                                message.rendered = render_markdown(&message.content);
                             }
 
                             draw_interface(terminal, &messages, &input, scroll, status, status_detail.as_deref())?;
 
-                            std::thread::sleep(Duration::from_millis(5));
+                            std::thread::sleep(Duration::from_millis(12));
                         }
                     }
 
@@ -270,6 +277,7 @@ fn run_interface(
                         messages.push(Message {
                             from_user: false,
                             content: format!("Error: {error}"),
+                            rendered: render_markdown(&format!("Error: {error}")),
                         });
                     }
                 }
@@ -408,7 +416,7 @@ fn draw_interface(
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             )]));
 
-            lines.extend(render_markdown(&message.content));
+            lines.extend(message.rendered.iter().cloned());
             lines.push(Line::from(""));
         }
 
@@ -472,8 +480,10 @@ fn render_markdown(content: &str) -> Vec<Line<'static>> {
     let mut language = String::new();
     let mut code = String::new();
 
-    let syntax_set = SyntaxSet::load_defaults_newlines();
-    let theme_set = ThemeSet::load_defaults();
+    static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+    static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
+    let syntax_set = SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines);
+    let theme_set = THEME_SET.get_or_init(ThemeSet::load_defaults);
 
     for line in content.lines() {
         if line.starts_with("```") {
