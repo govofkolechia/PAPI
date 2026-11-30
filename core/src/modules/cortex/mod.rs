@@ -50,7 +50,7 @@ impl CortexManager {
     }
 
     /// Record one interaction with a subject and topic.
-    pub fn record_interest(&self, subject: &str, topic: &str) -> Result<(), String> {
+    pub fn record_interest(&mut self, subject: &str, topic: &str) -> Result<(), String> {
         let subject = normalize_name(subject)?;
         let topic = normalize_name(topic)?;
 
@@ -517,7 +517,7 @@ mod tests {
     #[test]
     fn records_linked_global_and_topic_interest() {
         let temp = TestDirectory::new();
-        let cortex = CortexManager::open(&temp.0).unwrap();
+        let mut cortex = CortexManager::open(&temp.0).unwrap();
 
         cortex.record_interest("C++", "Memory Management").unwrap();
         cortex.record_interest("C++", "Memory Management").unwrap();
@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn creates_files_in_hierarchical_layout() {
         let temp = TestDirectory::new();
-        let cortex = CortexManager::open(&temp.0).unwrap();
+        let mut cortex = CortexManager::open(&temp.0).unwrap();
 
         cortex.record_interest("rust", "ownership").unwrap();
 
@@ -577,7 +577,7 @@ mod tests {
         let temp = TestDirectory::new();
 
         {
-            let cortex = CortexManager::open(&temp.0).unwrap();
+            let mut cortex = CortexManager::open(&temp.0).unwrap();
             cortex.record_interest("linux", "kernel").unwrap();
             cortex.record_interest("linux", "kernel").unwrap();
         }
@@ -627,7 +627,7 @@ mod tests {
         let temp = TestDirectory::new();
 
         {
-            let cortex = CortexManager::open(&temp.0).unwrap();
+            let mut cortex = CortexManager::open(&temp.0).unwrap();
             cortex.record_interest("Rust", "Ownership").unwrap();
 
             assert_eq!(cortex.pending_research_count(), 1);
