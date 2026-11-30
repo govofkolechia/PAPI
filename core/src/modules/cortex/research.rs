@@ -1,5 +1,5 @@
 use reqwest::{Url, blocking::Client, redirect::Policy};
-use std::{io::Read, time::Duration};
+use std::{io::Read, net::{IpAddr, SocketAddr, ToSocketAddrs}, time::Duration};
 
 const SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 const MAX_RESPONSE_BYTES: u64 = 1_000_000;
@@ -65,7 +65,11 @@ impl WebResearchProvider {
             .map_err(|error| format!("Invalid Cortex source URL: {error}"))?;
         validate_public_url(&url)?;
 
-        let response = self.client.get(url.clone()).send()
+        // Resolve hostnames ourselves, reject every non-public answer, and pin
+        // reqwest to those exact addresses to prevent DNS-rebinding between
+        // validation and connection. Redirects and environment proxies are off.
+        let fetch_client = build_pinned_fetch_client(&url)?;
+        let response = fetch_client.get(url.clone()).send()
             .map_err(|error| format!("Could not retrieve Cortex source: {error}"))?;
         if !response.status().is_success() {
             return Err(format!("Cortex source returned HTTP {}.", response.status()));
@@ -198,39 +202,110 @@ fn validate_public_url(url: &Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("Cortex sources must use HTTP or HTTPS.".into());
     }
+
     let Some(host) = url.host_str() else {
         return Err("Cortex source URL has no host.".into());
     };
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if host_lower == "localhost" || !host_lower.contains('.') && host_lower != "localhost" {
+    if host_lower == "localhost" || !host_lower.contains('.') {
         return Err("Cortex refuses local or single-label hostnames.".into());
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        let is_public = match ip {
-            std::net::IpAddr::V4(ip) => {
-                !ip.is_private()
-                    && !ip.is_loopback()
-                    && !ip.is_link_local()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && !ip.is_broadcast()
-                    && ip.octets()[0] != 0
-                    && ip.octets()[0] != 100
-                    && ip.octets()[0] < 224
-            }
-            std::net::IpAddr::V6(ip) => {
-                !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && !ip.is_unique_local()
-                    && !ip.is_unicast_link_local()
-            }
-        };
-        if !is_public {
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
             return Err("Cortex refuses non-public IP addresses.".into());
         }
     }
+
     Ok(())
+}
+
+/// Resolve a hostname once, validate every returned address, and pin the
+/// HTTP client to that set so a second DNS lookup cannot change the target.
+fn build_pinned_fetch_client(url: &Url) -> Result<Client, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "Cortex source URL has no host.".to_string())?;
+
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12))
+        .redirect(Policy::none())
+        .no_proxy()
+        .user_agent("PAPI-Cortex/1.0 (research source retrieval)");
+
+    if host.parse::<IpAddr>().is_err() {
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| "Cortex source URL has no valid port.".to_string())?;
+
+        let resolved = (host, port)
+            .to_socket_addrs()
+            .map_err(|error| format!("Could not resolve Cortex source hostname: {error}"))?
+            .collect::<Vec<_>>();
+
+        validate_public_addresses(&resolved)?;
+
+        // Port zero tells reqwest to use the URL's scheme/explicit port.
+        let pinned = resolved
+            .iter()
+            .map(|address| SocketAddr::new(address.ip(), 0))
+            .collect::<Vec<_>>();
+        builder = builder.resolve_to_addrs(host, &pinned);
+    }
+
+    builder
+        .build()
+        .map_err(|error| format!("Could not configure secure Cortex fetch client: {error}"))
+}
+
+fn validate_public_addresses(addresses: &[SocketAddr]) -> Result<(), String> {
+    if addresses.is_empty() {
+        return Err("Cortex source hostname resolved to no addresses.".into());
+    }
+
+    if addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        return Err("Cortex source hostname resolved to a non-public IP address.".into());
+    }
+
+    Ok(())
+}
+
+/// Conservative public-unicast check for IPv4 and IPv6 destinations.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            let first = octets[0];
+            let second = octets[1];
+
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && first != 0
+                && !(first == 100 && (64..=127).contains(&second))
+                && !(first == 192 && second == 0)
+                && !(first == 192 && second == 0 && octets[2] == 2)
+                && !(first == 192 && second == 88 && octets[2] == 99)
+                && !(first == 198 && (18..=19).contains(&second))
+                && !(first == 198 && second == 51 && octets[2] == 100)
+                && !(first == 203 && second == 0 && octets[2] == 113)
+                && first < 224
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            // Only accept global-unicast space (2000::/3), excluding
+            // protocol assignments, documentation, and transition ranges.
+            (segments[0] & 0xe000) == 0x2000
+                && !(segments[0] == 0x2001
+                    && (segments[1] <= 0x01ff || segments[1] == 0x0db8))
+                && segments[0] != 0x2002
+                && !(segments[0] == 0x3fff && (segments[1] & 0xfff0) == 0)
+        }
+    }
 }
 
 fn extract_page_content(input: &str, source_url: &Url) -> (String, String, String) {
@@ -474,6 +549,58 @@ mod tests {
         assert!(validate_public_url(&Url::parse("http://localhost/page").unwrap()).is_err());
         assert!(validate_public_url(&Url::parse("http://127.0.0.1/page").unwrap()).is_err());
         assert!(validate_public_url(&Url::parse("file:///etc/passwd").unwrap()).is_err());
+    }
+
+    #[test]
+    fn rejects_non_public_ipv4_and_ipv6_ranges() {
+        for address in [
+            "0.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "::",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "2002::1",
+            "3fff::1",
+        ] {
+            let ip = address.parse::<IpAddr>().unwrap();
+            assert!(!is_public_ip(ip), "unexpectedly accepted {address}");
+        }
+    }
+
+    #[test]
+    fn accepts_public_unicast_addresses() {
+        for address in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            let ip = address.parse::<IpAddr>().unwrap();
+            assert!(is_public_ip(ip), "unexpectedly rejected {address}");
+        }
+    }
+
+    #[test]
+    fn rejects_dns_answers_if_any_address_is_non_public() {
+        let mixed = [
+            "93.184.216.34:0".parse::<SocketAddr>().unwrap(),
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        ];
+        assert!(validate_public_addresses(&mixed).is_err());
+
+        let public = ["93.184.216.34:0".parse::<SocketAddr>().unwrap()];
+        assert!(validate_public_addresses(&public).is_ok());
+        assert!(validate_public_addresses(&[]).is_err());
     }
 
     #[test]
