@@ -93,6 +93,15 @@ impl ResourceManager {
         self.internet_available
     }
 
+    /// Apply a snapshot produced by an independent resource-monitor thread.
+    ///
+    /// Re-evaluates the local RAM hysteresis policy instead of trusting the
+    /// snapshot's derived permission flag.
+    pub fn apply_snapshot(&mut self, snapshot: &ResourceSnapshot) {
+        self.internet_available = snapshot.internet_available;
+        self.update_background_policy(snapshot.available_ram_bytes);
+    }
+
     /// Whether the most recent connectivity probe found internet access.
     pub fn internet_available(&self) -> bool {
         self.internet_available
