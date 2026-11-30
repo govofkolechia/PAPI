@@ -1,4 +1,7 @@
 pub mod classifier;
+pub mod scheduler;
+
+use scheduler::{ResearchScheduler, ResearchTask};
 
 use std::{
     fs,
@@ -10,6 +13,7 @@ use std::{
 pub struct CortexManager {
     root_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
+    scheduler: ResearchScheduler,
 }
 
 /// A subject or topic, its interest points, and its linked destination.
@@ -31,9 +35,12 @@ impl CortexManager {
         fs::create_dir_all(&data_dir)
             .map_err(|e| format!("Could not create '{}': {e}", data_dir.display()))?;
 
+        let scheduler = ResearchScheduler::open(data_dir.join("ResearchQueue.dat"))?;
+
         let manager = Self {
             root_dir: Some(root_dir.clone()),
             data_dir: Some(data_dir),
+            scheduler,
         };
 
         manager.migrate_legacy_data()?;
@@ -81,6 +88,9 @@ impl CortexManager {
 
         self.increment_page(&data_dir.join("Page.dat"), &subject, &subject_link)?;
 
+        // New or existing interests remain queued until research is saved.
+        self.scheduler.enqueue(&subject, &topic)?;
+
         Ok(())
     }
 
@@ -99,6 +109,32 @@ impl CortexManager {
                 .join(&subject)
                 .join(format!("{subject}.dat")),
         )
+    }
+
+    /// Select the next research task when resources permit and no user
+    /// conversation is active. The task remains queued until completed.
+    pub fn next_research_task(
+        &self,
+        background_allowed: bool,
+        user_conversation_active: bool,
+    ) -> Option<ResearchTask> {
+        self.scheduler
+            .next_task(background_allowed, user_conversation_active)
+    }
+
+    /// Mark a task complete after its knowledge file has been updated.
+    pub fn complete_research_task(
+        &mut self,
+        subject: &str,
+        topic: &str,
+    ) -> Result<bool, String> {
+        let subject = normalize_name(subject)?;
+        let topic = normalize_name(topic)?;
+        self.scheduler.complete(&subject, &topic)
+    }
+
+    pub fn pending_research_count(&self) -> usize {
+        self.scheduler.pending_count()
     }
 
     /// Get the absolute filesystem path of a knowledge file.
