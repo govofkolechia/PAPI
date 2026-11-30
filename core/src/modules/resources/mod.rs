@@ -316,6 +316,9 @@ MemAvailable:   12000000 kB
     fn resumes_background_learning_after_memory_recovers() {
         let mut manager = ResourceManager::new();
 
+        manager.internet_available = true;
+        manager.refresh_background_permission();
+
         manager.update_background_policy(3 * 1024 * 1024 * 1024);
         assert!(!manager.background_learning_allowed());
 
