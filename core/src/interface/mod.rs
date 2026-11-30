@@ -13,14 +13,20 @@ use ratatui::{
 };
 use std::{
     io::{self, Stdout},
-    time::Duration,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::{Duration, Instant},
 };
 use syntect::{
     easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet, util::LinesWithEndings,
 };
 
 use crate::PapiCore;
-use crate::modules::system::PapiConfig;
+use crate::modules::{
+    cortex::worker::{CortexResearchWorker, FetchedResearchTask, ResearchWorkerOutcome},
+    resources::monitor::{ResourceMonitor, ResourceMonitorEvent},
+    system::PapiConfig,
+};
 
 type PapiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
@@ -40,10 +46,16 @@ struct Message {
 
 pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let config = PapiConfig::for_root("/mnt/papi");
+    let min_available_ram_bytes = config.min_available_ram_bytes;
     let mut papi = PapiCore::initialize(config)?;
 
     println!("Starting PAPI Assistant...");
     papi.start_assistant()?;
+
+    let monitor = ResourceMonitor::start(
+        min_available_ram_bytes,
+        Duration::from_secs(5),
+    )?;
 
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
@@ -52,10 +64,12 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
 
-    let result = run_interface(&mut terminal, &mut papi);
+    let result = run_interface(&mut terminal, &mut papi, &monitor);
+    let monitor_result = monitor.shutdown();
     let shutdown_result = papi.shutdown();
 
     result?;
+    monitor_result?;
     shutdown_result?;
 
     Ok(())
@@ -64,6 +78,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
 fn run_interface(
     terminal: &mut PapiTerminal,
     papi: &mut PapiCore,
+    monitor: &ResourceMonitor,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut messages = vec![Message {
         from_user: false,
@@ -73,8 +88,94 @@ fn run_interface(
     let mut input = String::new();
     let mut scroll: u16 = 0;
     let mut status = "ONLINE";
+    let worker = CortexResearchWorker::new();
+    let (fetch_tx, fetch_rx) = mpsc::sync_channel(1);
+    let mut fetch_in_progress = false;
+    let mut fetched_ready: Option<FetchedResearchTask> = None;
+    let mut retry_after: Option<Instant> = None;
 
     loop {
+        // Apply only the newest resource state on the Core-owning thread.
+        loop {
+            match monitor.try_recv() {
+                Ok(ResourceMonitorEvent::Snapshot(snapshot)) => {
+                    papi.apply_resource_snapshot(&snapshot);
+                }
+                Ok(ResourceMonitorEvent::Error(_)) => {}
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+
+        if fetch_in_progress {
+            match fetch_rx.try_recv() {
+                Ok(Ok(fetched)) => {
+                    fetch_in_progress = false;
+                    fetched_ready = Some(fetched);
+                    status = "RESEARCH READY";
+                }
+                Ok(Err(_)) => {
+                    fetch_in_progress = false;
+                    retry_after = Some(Instant::now() + Duration::from_secs(60));
+                    status = "RESEARCH PAUSED";
+                }
+                Err(TryRecvError::Disconnected) => {
+                    fetch_in_progress = false;
+                    retry_after = Some(Instant::now() + Duration::from_secs(60));
+                    status = "RESEARCH PAUSED";
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        // User input always wins. Do not begin model inference while keys are
+        // waiting or the user is composing a message.
+        if fetched_ready.is_some()
+            && papi.resources.background_learning_allowed()
+            && input.is_empty()
+            && !event::poll(Duration::ZERO)?
+        {
+            if let Some(fetched) = fetched_ready.take() {
+                status = "RESEARCHING";
+                let outcome = worker.persist_fetched(papi, fetched, false);
+                match outcome {
+                    ResearchWorkerOutcome::Completed { .. } => {
+                        retry_after = None;
+                        status = "ONLINE";
+                    }
+                    ResearchWorkerOutcome::Failed { .. } => {
+                        retry_after = Some(Instant::now() + Duration::from_secs(60));
+                        status = "RESEARCH PAUSED";
+                    }
+                    ResearchWorkerOutcome::Paused => {
+                        // The queue entry remains persistent; the next pass
+                        // can fetch it again after the resource gate recovers.
+                        retry_after = Some(Instant::now() + Duration::from_secs(5));
+                        status = "ONLINE";
+                    }
+                    ResearchWorkerOutcome::Idle => {
+                        status = "ONLINE";
+                    }
+                }
+            }
+        }
+
+        // Web search and page retrieval run on a detached, bounded worker.
+        // The Assistant model is never touched from this thread.
+        if !fetch_in_progress
+            && fetched_ready.is_none()
+            && retry_after.is_none_or(|deadline| Instant::now() >= deadline)
+        {
+            if let Some(task) = papi.next_cortex_research_task(false) {
+                fetch_in_progress = true;
+                status = "RESEARCHING";
+                let worker = worker.clone();
+                let sender = fetch_tx.clone();
+                thread::spawn(move || {
+                    let _ = sender.send(worker.fetch_task(task));
+                });
+            }
+        }
+
         draw_interface(terminal, &messages, &input, scroll, status)?;
 
         if !event::poll(Duration::from_millis(100))? {
@@ -159,8 +260,6 @@ fn run_interface(
                         });
                     }
                 }
-
-                status = "ONLINE";
 
                 status = "ONLINE";
             }
