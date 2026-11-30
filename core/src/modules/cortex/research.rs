@@ -172,7 +172,7 @@ fn validate_public_url(url: &Url) -> Result<(), String> {
                     && !ip.is_broadcast()
                     && ip.octets()[0] != 0
                     && ip.octets()[0] != 100
-                        || (ip.octets()[0] == 100 && !(64..=127).contains(&ip.octets()[1]))
+                    && ip.octets()[0] < 224
             }
             std::net::IpAddr::V6(ip) => {
                 !ip.is_loopback()
