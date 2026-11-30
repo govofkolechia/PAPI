@@ -1,7 +1,8 @@
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use std::{io::Read, net::{IpAddr, SocketAddr, ToSocketAddrs}, time::Duration};
 
-const SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
+const WIKIPEDIA_SEARCH_ENDPOINT: &str = "https://en.wikipedia.org/w/api.php";
+const STACK_EXCHANGE_SEARCH_ENDPOINT: &str = "https://api.stackexchange.com/2.3/search/advanced";
 const MAX_RESPONSE_BYTES: u64 = 1_000_000;
 const MAX_RESULTS: usize = 10;
 
@@ -168,33 +169,82 @@ impl WebResearchProvider {
             return Err("Cortex research query exceeds 500 characters.".into());
         }
 
-        let mut endpoint = Url::parse(SEARCH_ENDPOINT)
-            .map_err(|error| format!("Invalid search endpoint: {error}"))?;
-        endpoint.query_pairs_mut().append_pair("q", query);
+        let mut results = self.search_wikipedia(query).unwrap_or_default();
+        let stack_results = self.search_stack_exchange(query).unwrap_or_default();
+
+        for result in stack_results {
+            if !results.iter().any(|existing| existing.url == result.url) {
+                results.push(result);
+            }
+            if results.len() >= MAX_RESULTS {
+                break;
+            }
+        }
+
+        if results.is_empty() {
+            return Err(
+                "Cortex search providers returned no usable results (Wikipedia and Stack Exchange)."
+                    .into(),
+            );
+        }
+        Ok(results.into_iter().take(MAX_RESULTS).collect())
+    }
+
+    fn search_wikipedia(&self, query: &str) -> Result<Vec<ResearchResult>, String> {
+        let mut endpoint = Url::parse(WIKIPEDIA_SEARCH_ENDPOINT)
+            .map_err(|error| format!("Invalid Wikipedia search endpoint: {error}"))?;
+        endpoint.query_pairs_mut()
+            .append_pair("action", "query")
+            .append_pair("list", "search")
+            .append_pair("srsearch", query)
+            .append_pair("format", "json")
+            .append_pair("utf8", "1")
+            .append_pair("srlimit", "10");
 
         let response = self.client.get(endpoint).send()
-            .map_err(|error| format!("Cortex web search failed: {error}"))?;
+            .map_err(|error| format!("Wikipedia search failed: {error}"))?;
         if !response.status().is_success() {
-            return Err(format!("Cortex web search returned HTTP {}.", response.status()));
+            return Err(format!("Wikipedia search returned HTTP {}.", response.status()));
         }
         if response.content_length().is_some_and(|length| length > MAX_RESPONSE_BYTES) {
-            return Err("Cortex search response exceeded the size limit.".into());
+            return Err("Wikipedia search response exceeded the size limit.".into());
         }
-
         let mut body = Vec::new();
         response.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut body)
-            .map_err(|error| format!("Could not read Cortex search response: {error}"))?;
+            .map_err(|error| format!("Could not read Wikipedia search response: {error}"))?;
         if body.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err("Cortex search response exceeded the size limit.".into());
+            return Err("Wikipedia search response exceeded the size limit.".into());
         }
-
-        let html = String::from_utf8_lossy(&body);
-        let results = parse_search_results(&html);
-        if results.is_empty() {
-            return Err("Cortex search returned no usable source links.".into());
-        }
-        Ok(results)
+        parse_wikipedia_results(&body)
     }
+
+    fn search_stack_exchange(&self, query: &str) -> Result<Vec<ResearchResult>, String> {
+        let mut endpoint = Url::parse(STACK_EXCHANGE_SEARCH_ENDPOINT)
+            .map_err(|error| format!("Invalid Stack Exchange search endpoint: {error}"))?;
+        endpoint.query_pairs_mut()
+            .append_pair("order", "desc")
+            .append_pair("sort", "relevance")
+            .append_pair("q", query)
+            .append_pair("site", "stackoverflow")
+            .append_pair("pagesize", "10");
+
+        let response = self.client.get(endpoint).send()
+            .map_err(|error| format!("Stack Exchange search failed: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("Stack Exchange search returned HTTP {}.", response.status()));
+        }
+        if response.content_length().is_some_and(|length| length > MAX_RESPONSE_BYTES) {
+            return Err("Stack Exchange search response exceeded the size limit.".into());
+        }
+        let mut body = Vec::new();
+        response.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut body)
+            .map_err(|error| format!("Could not read Stack Exchange search response: {error}"))?;
+        if body.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err("Stack Exchange search response exceeded the size limit.".into());
+        }
+        parse_stack_exchange_results(&body)
+    }
+
 }
 
 
@@ -321,6 +371,46 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 && !(segments[0] == 0x3fff && (segments[1] & 0xfff0) == 0)
         }
     }
+}
+
+fn parse_wikipedia_results(body: &[u8]) -> Result<Vec<ResearchResult>, String> {
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| format!("Invalid Wikipedia search response: {error}"))?;
+    let entries = value["query"]["search"].as_array()
+        .ok_or_else(|| "Wikipedia search response contained no result list.".to_string())?;
+    let mut results = Vec::new();
+
+    for entry in entries.iter().take(MAX_RESULTS) {
+        let Some(title) = entry["title"].as_str() else { continue };
+        let title = clean_html_text(title);
+        if title.is_empty() { continue; }
+        let slug = title.replace(' ', "_");
+        let url = Url::parse("https://en.wikipedia.org/wiki/")
+            .and_then(|base| base.join(&slug))
+            .map_err(|error| format!("Invalid Wikipedia result URL: {error}"))?;
+        if validate_public_url(&url).is_err() { continue; }
+        results.push(ResearchResult { title, url: url.to_string() });
+    }
+    Ok(results)
+}
+
+fn parse_stack_exchange_results(body: &[u8]) -> Result<Vec<ResearchResult>, String> {
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| format!("Invalid Stack Exchange search response: {error}"))?;
+    let entries = value["items"].as_array()
+        .ok_or_else(|| "Stack Exchange search response contained no result list.".to_string())?;
+    let mut results = Vec::new();
+
+    for entry in entries.iter().take(MAX_RESULTS) {
+        let (Some(title), Some(link)) = (entry["title"].as_str(), entry["link"].as_str()) else {
+            continue;
+        };
+        let title = clean_html_text(title);
+        let Ok(url) = Url::parse(link) else { continue };
+        if title.is_empty() || validate_public_url(&url).is_err() { continue; }
+        results.push(ResearchResult { title, url: url.to_string() });
+    }
+    Ok(results)
 }
 
 fn extract_page_content(input: &str, source_url: &Url) -> (String, String, String) {
@@ -538,6 +628,24 @@ fn decode_entities(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_wikipedia_search_results() {
+        let body = br#"{"query":{"search":[{"title":"Rust (programming language)"},{"title":"Ownership (computer science)"}]}}"#;
+        let results = parse_wikipedia_results(body).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "Rust (programming language)");
+        assert_eq!(results[0].url, "https://en.wikipedia.org/wiki/Rust_(programming_language)");
+    }
+
+    #[test]
+    fn parses_only_public_http_stack_exchange_results() {
+        let body = br#"{"items":[{"title":"Rust ownership explained","link":"https://stackoverflow.com/questions/1/example"},{"title":"Unsafe","link":"file:///etc/passwd"}]}"#;
+        let results = parse_stack_exchange_results(body).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Rust ownership explained");
+        assert_eq!(results[0].url, "https://stackoverflow.com/questions/1/example");
+    }
 
     #[test]
     fn rejects_invalid_search_and_fetch_limits_before_network_access() {
