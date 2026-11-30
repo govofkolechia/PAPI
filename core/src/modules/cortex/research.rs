@@ -5,6 +5,18 @@ const SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 const MAX_RESPONSE_BYTES: u64 = 1_000_000;
 const MAX_RESULTS: usize = 10;
 
+const MAX_PAGE_BYTES: u64 = 2_000_000;
+const MAX_PAGE_CHARS: usize = 200_000;
+
+/// Readable, bounded representation of a fetched web page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetrievedPage {
+    pub title: String,
+    pub canonical_url: String,
+    pub retrieved_unix: u64,
+    pub text: String,
+}
+
 /// A candidate source discovered for a Cortex research task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResearchResult {
@@ -36,6 +48,66 @@ impl WebResearchProvider {
             .unwrap_or_else(|_| Client::new());
 
         Self { client }
+    }
+
+    /// Fetch and extract readable text from one discovered page.
+    ///
+    /// Redirects are deliberately disabled. Only HTML and plain text responses
+    /// are accepted, and the response body is capped before parsing.
+    pub fn fetch_page(&self, source_url: &str) -> Result<RetrievedPage, String> {
+        let url = Url::parse(source_url)
+            .map_err(|error| format!("Invalid Cortex source URL: {error}"))?;
+        validate_public_url(&url)?;
+
+        let response = self.client.get(url.clone()).send()
+            .map_err(|error| format!("Could not retrieve Cortex source: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("Cortex source returned HTTP {}.", response.status()));
+        }
+        if response.url() != &url {
+            return Err("Cortex source changed URL unexpectedly.".into());
+        }
+
+        let content_type = response.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if content_type != "text/html" && content_type != "application/xhtml+xml"
+            && content_type != "text/plain"
+        {
+            return Err(format!("Unsupported Cortex source content type '{content_type}'."));
+        }
+        if response.content_length().is_some_and(|length| length > MAX_PAGE_BYTES) {
+            return Err("Cortex source exceeded the 2 MB size limit.".into());
+        }
+
+        let mut body = Vec::new();
+        response.take(MAX_PAGE_BYTES + 1).read_to_end(&mut body)
+            .map_err(|error| format!("Could not read Cortex source: {error}"))?;
+        if body.len() as u64 > MAX_PAGE_BYTES {
+            return Err("Cortex source exceeded the 2 MB size limit.".into());
+        }
+
+        let page = String::from_utf8_lossy(&body);
+        let (title, text, canonical_url) = extract_page_content(&page, &url);
+        if text.trim().is_empty() {
+            return Err("Cortex source contained no readable text.".into());
+        }
+
+        Ok(RetrievedPage {
+            title: if title.is_empty() { url.host_str().unwrap_or("Untitled source").to_string() } else { title },
+            canonical_url,
+            retrieved_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+            text,
+        })
     }
 
     /// Search the public web and return up to ten external HTTP(S) sources.
@@ -75,6 +147,105 @@ impl WebResearchProvider {
         }
         Ok(results)
     }
+}
+
+
+fn validate_public_url(url: &Url) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Cortex sources must use HTTP or HTTPS.".into());
+    }
+    let Some(host) = url.host_str() else {
+        return Err("Cortex source URL has no host.".into());
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower == "localhost" || !host_lower.contains('.') && host_lower != "localhost" {
+        return Err("Cortex refuses local or single-label hostnames.".into());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let is_public = match ip {
+            std::net::IpAddr::V4(ip) => ip.is_global(),
+            std::net::IpAddr::V6(ip) => ip.is_global(),
+        };
+        if !is_public {
+            return Err("Cortex refuses non-public IP addresses.".into());
+        }
+    }
+    Ok(())
+}
+
+fn extract_page_content(input: &str, source_url: &Url) -> (String, String, String) {
+    let title = extract_element(input, "title").unwrap_or_default();
+    let canonical = extract_canonical(input)
+        .and_then(|value| Url::parse(source_url.as_str()).ok()?.join(&value).ok())
+        .filter(|url| validate_public_url(url).is_ok())
+        .map(|url| url.to_string())
+        .unwrap_or_else(|| source_url.to_string());
+
+    let without_noise = remove_elements(input, &["script", "style", "noscript", "svg", "nav", "footer", "header"]);
+    let text = clean_html_text(&without_noise);
+    let text = text.chars().take(MAX_PAGE_CHARS).collect::<String>();
+    (title, text, canonical)
+}
+
+fn extract_element(input: &str, tag: &str) -> Option<String> {
+    let lower = input.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let start = lower.find(&open)?;
+    let after_open = &input[start..];
+    let content_start = after_open.find('>')? + 1;
+    let content = &after_open[content_start..];
+    let close = format!("</{tag}>");
+    let end = content.to_ascii_lowercase().find(&close)?;
+    let value = clean_html_text(&content[..end]);
+    (!value.is_empty()).then_some(value)
+}
+
+fn extract_canonical(input: &str) -> Option<String> {
+    let lower = input.to_ascii_lowercase();
+    let mut rest = input;
+    let mut offset = 0;
+    while let Some(index) = lower[offset..].find("<link") {
+        let start = offset + index;
+        let tail = &input[start..];
+        let end = tail.find('>')?;
+        let attrs = &tail[5..end];
+        let rel = attribute(attrs, "rel").unwrap_or_default();
+        if rel.split_whitespace().any(|part| part.eq_ignore_ascii_case("canonical")) {
+            return attribute(attrs, "href");
+        }
+        offset = start + end + 1;
+        if offset >= input.len() { break; }
+        rest = &input[offset..];
+        let _ = rest;
+    }
+    None
+}
+
+fn remove_elements(input: &str, tags: &[&str]) -> String {
+    let mut output = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let next = tags.iter()
+            .filter_map(|tag| lower[cursor..].find(&format!("<{tag}")).map(|index| (index, *tag)))
+            .min_by_key(|(index, _)| *index);
+        let Some((relative, tag)) = next else {
+            output.push_str(&input[cursor..]);
+            break;
+        };
+        let start = cursor + relative;
+        output.push_str(&input[cursor..start]);
+        let after_open = &input[start..];
+        let Some(open_end) = after_open.find('>') else { break };
+        let content_start = start + open_end + 1;
+        let close = format!("</{tag}>");
+        let Some(close_relative) = lower[content_start..].find(&close) else {
+            cursor = content_start;
+            continue;
+        };
+        cursor = content_start + close_relative + close.len();
+    }
+    output
 }
 
 fn parse_search_results(html: &str) -> Vec<ResearchResult> {
@@ -220,6 +391,33 @@ fn decode_entities(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_title_text_and_canonical_url() {
+        let source = Url::parse("https://example.com/page").unwrap();
+        let html = r#"<html><head><title>Example Guide</title><link rel="canonical" href="/guide"></head><body><nav>Menu</nav><main><p>Hello <b>world</b>.</p><script>secret()</script></main></body></html>"#;
+        let (title, text, canonical) = extract_page_content(html, &source);
+        assert_eq!(title, "Example Guide");
+        assert!(text.contains("Hello world."));
+        assert!(!text.contains("Menu"));
+        assert!(!text.contains("secret"));
+        assert_eq!(canonical, "https://example.com/guide");
+    }
+
+    #[test]
+    fn rejects_local_and_non_http_source_urls() {
+        assert!(validate_public_url(&Url::parse("http://localhost/page").unwrap()).is_err());
+        assert!(validate_public_url(&Url::parse("http://127.0.0.1/page").unwrap()).is_err());
+        assert!(validate_public_url(&Url::parse("file:///etc/passwd").unwrap()).is_err());
+    }
+
+    #[test]
+    fn caps_extracted_page_text() {
+        let source = Url::parse("https://example.com/").unwrap();
+        let html = format!("<body>{}</body>", "x".repeat(MAX_PAGE_CHARS + 100));
+        let (_, text, _) = extract_page_content(&html, &source);
+        assert_eq!(text.chars().count(), MAX_PAGE_CHARS);
+    }
 
     #[test]
     fn extracts_external_search_results_and_unwraps_tracking_links() {
