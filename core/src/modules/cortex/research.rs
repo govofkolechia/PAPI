@@ -207,7 +207,7 @@ fn validate_public_url(url: &Url) -> Result<(), String> {
         return Err("Cortex source URL has no host.".into());
     };
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = parse_ip_literal(host) {
         if !is_public_ip(ip) {
             return Err("Cortex refuses non-public IP addresses.".into());
         }
@@ -241,7 +241,7 @@ fn build_pinned_fetch_client(url: &Url) -> Result<Client, String> {
         .no_proxy()
         .user_agent("PAPI-Cortex/1.0 (research source retrieval)");
 
-    if host.parse::<IpAddr>().is_err() {
+    if parse_ip_literal(host).is_none() {
         let port = url
             .port_or_known_default()
             .ok_or_else(|| "Cortex source URL has no valid port.".to_string())?;
@@ -264,6 +264,14 @@ fn build_pinned_fetch_client(url: &Url) -> Result<Client, String> {
     builder
         .build()
         .map_err(|error| format!("Could not configure secure Cortex fetch client: {error}"))
+}
+
+fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    let unwrapped = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    unwrapped.parse::<IpAddr>().ok()
 }
 
 fn validate_public_addresses(addresses: &[SocketAddr]) -> Result<(), String> {
