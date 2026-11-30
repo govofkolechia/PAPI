@@ -1,22 +1,28 @@
 use crate::modules::PapiCore;
 
-use super::research::WebResearchProvider;
+use super::{
+    research::{ResearchedSource, WebResearchProvider},
+    scheduler::ResearchTask,
+};
+
+/// Research data fetched independently of the Assistant model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedResearchTask {
+    pub task: ResearchTask,
+    pub sources: Vec<ResearchedSource>,
+}
 
 /// Result of one bounded Cortex background-research pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResearchWorkerOutcome {
-    /// Research was not started because resources or user activity prohibit it.
     Paused,
-    /// The persistent queue has no pending work.
     Idle,
-    /// One queued task was researched, saved, and removed from the queue.
     Completed {
         subject: String,
         topic: String,
         source_count: usize,
         claim_count: usize,
     },
-    /// One task failed. It remains in the persistent queue for a later retry.
     Failed {
         subject: String,
         topic: String,
@@ -24,12 +30,11 @@ pub enum ResearchWorkerOutcome {
     },
 }
 
-/// Executes at most one queued Cortex task per call.
+/// Performs bounded web retrieval separately from model inference.
 ///
-/// The caller must invoke this from a background execution context, never from
-/// the TUI render/input loop. It uses the existing PAPI Assistant model for
-/// claim extraction and leaves failed tasks queued.
-#[derive(Debug)]
+/// Call `fetch_task` on a background thread. Call `persist_fetched` only
+/// from the Core-owning thread, after checking that interactive work is idle.
+#[derive(Debug, Clone)]
 pub struct CortexResearchWorker {
     provider: WebResearchProvider,
 }
@@ -41,39 +46,32 @@ impl CortexResearchWorker {
         }
     }
 
-    /// Run one research task if the resource gate is open and the user is idle.
+    /// Fetch sources for one already-selected queue task.
     ///
-    /// This method is deliberately bounded to one task. The caller controls
-    /// when it is invoked again, allowing user conversations and resource
-    /// monitoring to take priority between research passes.
-    pub fn run_one(
+    /// This method does not access PapiCore or the Assistant runtime, so it
+    /// can safely run while the TUI remains responsive.
+    pub fn fetch_task(&self, task: ResearchTask) -> Result<FetchedResearchTask, String> {
+        let query = format!("{} {}", task.subject, task.topic);
+        let sources = self.provider.search_and_fetch(&query, 3)?;
+        Ok(FetchedResearchTask { task, sources })
+    }
+
+    /// Run model extraction and persistence on the Core-owning thread.
+    ///
+    /// The resource gate and user-activity flag are checked again here because
+    /// conditions may have changed while web retrieval was in progress.
+    pub fn persist_fetched(
         &self,
         core: &mut PapiCore,
+        fetched: FetchedResearchTask,
         user_conversation_active: bool,
     ) -> ResearchWorkerOutcome {
-        let background_allowed = core.resources.background_learning_allowed();
+        let task = fetched.task;
+        if user_conversation_active || !core.resources.background_learning_allowed() {
+            return ResearchWorkerOutcome::Paused;
+        }
 
-        let Some(task) = core.next_cortex_research_task(user_conversation_active) else {
-            return if user_conversation_active || !background_allowed {
-                ResearchWorkerOutcome::Paused
-            } else {
-                ResearchWorkerOutcome::Idle
-            };
-        };
-
-        let query = format!("{} {}", task.subject, task.topic);
-        let sources = match self.provider.search_and_fetch(&query, 3) {
-            Ok(sources) => sources,
-            Err(error) => {
-                return ResearchWorkerOutcome::Failed {
-                    subject: task.subject,
-                    topic: task.topic,
-                    error,
-                };
-            }
-        };
-
-        match core.save_cortex_research(&task.subject, &task.topic, &sources) {
+        match core.save_cortex_research(&task.subject, &task.topic, &fetched.sources) {
             Ok(document) => ResearchWorkerOutcome::Completed {
                 subject: task.subject,
                 topic: task.topic,
@@ -87,6 +85,38 @@ impl CortexResearchWorker {
             },
         }
     }
+
+    /// Synchronous convenience path for tests and non-interactive callers.
+    ///
+    /// Interactive applications should split fetch_task and persist_fetched
+    /// so network operations never block the input/render loop.
+    pub fn run_one(
+        &self,
+        core: &mut PapiCore,
+        user_conversation_active: bool,
+    ) -> ResearchWorkerOutcome {
+        let background_allowed = core.resources.background_learning_allowed();
+        let Some(task) = core.next_cortex_research_task(user_conversation_active) else {
+            return if user_conversation_active || !background_allowed {
+                ResearchWorkerOutcome::Paused
+            } else {
+                ResearchWorkerOutcome::Idle
+            };
+        };
+
+        let fetched = match self.fetch_task(task.clone()) {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                return ResearchWorkerOutcome::Failed {
+                    subject: task.subject,
+                    topic: task.topic,
+                    error,
+                };
+            }
+        };
+
+        self.persist_fetched(core, fetched, user_conversation_active)
+    }
 }
 
 impl Default for CortexResearchWorker {
@@ -98,49 +128,87 @@ impl Default for CortexResearchWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::system::PapiConfig;
+    use crate::modules::{cortex::research::{ResearchResult, RetrievedPage}, system::PapiConfig};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_ID: AtomicU64 = AtomicU64::new(0);
 
-    #[test]
-    fn pauses_without_removing_queued_tasks_when_resources_are_unavailable() {
+    fn test_core() -> (PapiCore, std::path::PathBuf) {
         let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "papi-cortex-worker-{}-{id}",
             std::process::id()
         ));
-        let config = PapiConfig::for_root(root.clone());
-        let mut core = PapiCore::initialize(config).unwrap();
+        let core = PapiCore::initialize(PapiConfig::for_root(root.clone())).unwrap();
+        (core, root)
+    }
+
+    fn fetched_task() -> FetchedResearchTask {
+        FetchedResearchTask {
+            task: ResearchTask {
+                subject: "rust".into(),
+                topic: "ownership".into(),
+            },
+            sources: vec![ResearchedSource {
+                discovered: ResearchResult {
+                    title: "Rust Book".into(),
+                    url: "https://doc.rust-lang.org/book/".into(),
+                },
+                page: RetrievedPage {
+                    title: "Rust Book".into(),
+                    canonical_url: "https://doc.rust-lang.org/book/".into(),
+                    retrieved_unix: 1,
+                    text: "Rust ownership gives each value a single owner.".into(),
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn pauses_without_removing_queued_tasks_when_resources_are_unavailable() {
+        let (mut core, root) = test_core();
         core.cortex.record_interest("rust", "ownership").unwrap();
 
-        let worker = CortexResearchWorker::new();
-        let outcome = worker.run_one(&mut core, false);
-
+        let outcome = CortexResearchWorker::new().run_one(&mut core, false);
         assert_eq!(outcome, ResearchWorkerOutcome::Paused);
         assert_eq!(core.cortex.pending_research_count(), 1);
-
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn pauses_during_user_conversations_without_removing_queued_tasks() {
-        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "papi-cortex-worker-{}-{id}",
-            std::process::id()
-        ));
-        let config = PapiConfig::for_root(root.clone());
-        let mut core = PapiCore::initialize(config).unwrap();
+        let (mut core, root) = test_core();
         core.cortex.record_interest("rust", "ownership").unwrap();
 
-        // Even with no resource permission, active user work is an explicit pause.
-        let worker = CortexResearchWorker::new();
-        let outcome = worker.run_one(&mut core, true);
+        let outcome = CortexResearchWorker::new().run_one(&mut core, true);
+        assert_eq!(outcome, ResearchWorkerOutcome::Paused);
+        assert_eq!(core.cortex.pending_research_count(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fetched_research_is_preserved_when_resources_close_before_inference() {
+        let (mut core, root) = test_core();
+        core.cortex.record_interest("rust", "ownership").unwrap();
+
+        let outcome = CortexResearchWorker::new()
+            .persist_fetched(&mut core, fetched_task(), false);
 
         assert_eq!(outcome, ResearchWorkerOutcome::Paused);
         assert_eq!(core.cortex.pending_research_count(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
+    #[test]
+    fn fetched_research_is_preserved_when_user_work_takes_priority() {
+        let (mut core, root) = test_core();
+        core.cortex.record_interest("rust", "ownership").unwrap();
+
+        let outcome = CortexResearchWorker::new()
+            .persist_fetched(&mut core, fetched_task(), true);
+
+        assert_eq!(outcome, ResearchWorkerOutcome::Paused);
+        assert_eq!(core.cortex.pending_research_count(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 }
