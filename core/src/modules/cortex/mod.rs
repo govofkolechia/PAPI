@@ -3,6 +3,7 @@ pub mod classifier;
 pub mod knowledge;
 pub mod research;
 pub mod scheduler;
+pub mod worker;
 
 use knowledge::KnowledgeDocument;
 use scheduler::{ResearchScheduler, ResearchTask};
