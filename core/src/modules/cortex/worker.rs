@@ -29,7 +29,7 @@ pub enum ResearchWorkerOutcome {
 /// The caller must invoke this from a background execution context, never from
 /// the TUI render/input loop. It uses the existing PAPI Assistant model for
 /// claim extraction and leaves failed tasks queued.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CortexResearchWorker {
     provider: WebResearchProvider,
 }
