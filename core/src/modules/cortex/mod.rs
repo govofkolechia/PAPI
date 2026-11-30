@@ -1,5 +1,6 @@
 pub mod classifier;
 pub mod knowledge;
+pub mod research;
 pub mod scheduler;
 
 use knowledge::KnowledgeDocument;
