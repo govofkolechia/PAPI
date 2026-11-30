@@ -485,63 +485,6 @@ fn remove_elements(input: &str, tags: &[&str]) -> String {
     output
 }
 
-fn parse_search_results(html: &str) -> Vec<ResearchResult> {
-    let mut results = Vec::new();
-    let mut remaining = html;
-
-    while let Some(anchor_start) = remaining.find("<a ") {
-        remaining = &remaining[anchor_start + 3..];
-        let Some(tag_end) = remaining.find('>') else { break };
-        let attributes = &remaining[..tag_end];
-
-        if !attribute(attributes, "class")
-            .is_some_and(|class| class.split_whitespace().any(|item| item == "result__a"))
-        {
-            remaining = &remaining[tag_end + 1..];
-            continue;
-        }
-
-        let Some(href) = attribute(attributes, "href") else {
-            remaining = &remaining[tag_end + 1..];
-            continue;
-        };
-        let after_tag = &remaining[tag_end + 1..];
-        let Some(text_end) = after_tag.find("</a>") else { break };
-        let title = clean_html_text(&after_tag[..text_end]);
-        remaining = &after_tag[text_end + 4..];
-
-        let Ok(base) = Url::parse(SEARCH_ENDPOINT) else { continue };
-        let Ok(link) = base.join(&href) else { continue };
-        let destination = if link.host_str().is_some_and(|host| host.ends_with("duckduckgo.com")) {
-            link.query_pairs()
-                .find(|(key, _)| key == "uddg")
-                .map(|(_, value)| value.into_owned())
-        } else {
-            Some(link.to_string())
-        };
-
-        let Some(destination) = destination else { continue };
-        let Ok(url) = Url::parse(&destination) else { continue };
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || title.is_empty()
-            || results.iter().any(|result: &ResearchResult| result.url == url.as_str())
-        {
-            continue;
-        }
-
-        results.push(ResearchResult {
-            title,
-            url: url.to_string(),
-        });
-        if results.len() == MAX_RESULTS {
-            break;
-        }
-    }
-
-    results
-}
-
 fn attribute(tag: &str, name: &str) -> Option<String> {
     let bytes = tag.as_bytes();
     let mut cursor = 0;
@@ -748,44 +691,6 @@ mod tests {
         let html = format!("<body>{}</body>", "x".repeat(MAX_PAGE_CHARS + 100));
         let (_, text, _) = extract_page_content(&html, &source);
         assert_eq!(text.chars().count(), MAX_PAGE_CHARS);
-    }
-
-    #[test]
-    fn extracts_external_search_results_and_unwraps_tracking_links() {
-        let html = r#"
-            <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Frust">
-                Rust &amp; Ownership
-            </a>
-            <a class="result__a" href="https://example.org/docs">
-                <b>Official</b> Docs
-            </a>
-        "#;
-
-        let results = parse_search_results(html);
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].title, "Rust & Ownership");
-        assert_eq!(results[0].url, "https://example.com/rust");
-        assert_eq!(results[1].title, "Official Docs");
-        assert_eq!(results[1].url, "https://example.org/docs");
-    }
-
-    #[test]
-    fn ignores_non_result_and_non_http_links() {
-        let html = r#"
-            <a class="header" href="https://example.com">Header</a>
-            <a class="result__a" href="javascript:alert(1)">Unsafe</a>
-            <a class="result__a" href="file:///etc/passwd">Local file</a>
-        "#;
-        assert!(parse_search_results(html).is_empty());
-    }
-
-    #[test]
-    fn removes_duplicate_results_and_limits_result_count() {
-        let mut html = String::new();
-        for _ in 0..12 {
-            html.push_str(r#"<a class="result__a" href="https://example.com">Example</a>"#);
-        }
-        assert_eq!(parse_search_results(&html).len(), 1);
     }
 
     #[test]
