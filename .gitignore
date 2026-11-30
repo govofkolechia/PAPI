@@ -1,0 +1,28 @@
+# Rust build artifacts
+target/
+**/target/
+
+# AI models and large runtime dependencies
+models/
+llama.cpp/
+
+# Runtime data and private databases
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+
+# Logs
+logs/
+*.log
+
+# Temporary files
+*.tmp
+*.bak
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
