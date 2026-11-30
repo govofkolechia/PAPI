@@ -25,7 +25,8 @@ pub struct ResourceMonitor {
 impl ResourceMonitor {
     /// Start monitoring at the requested interval.
     ///
-    /// The first sample occurs after one interval. A zero interval is rejected.
+    /// An initial RAM/CPU sample is published immediately; connectivity is
+    /// checked on subsequent intervals. A zero interval is rejected.
     pub fn start(
         min_available_ram_bytes: u64,
         interval: Duration,
