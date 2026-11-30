@@ -144,7 +144,8 @@ fn run_interface(
             && !event::poll(Duration::ZERO)?
         {
             if let Some(fetched) = fetched_ready.take() {
-                status = "RESEARCHING";
+                // Inference is synchronous here, so setting a status immediately
+                // before it would not be rendered until inference has finished.
                 let outcome = worker.persist_fetched(papi, fetched, false);
                 match outcome {
                     ResearchWorkerOutcome::Completed { subject, topic, source_count, claim_count } => {
