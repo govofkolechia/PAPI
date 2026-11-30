@@ -268,7 +268,7 @@ Run tests:
 cargo test
 ```
 
-Run tests serially:
+Run tests serially: (When running "cargo test" directly, some tests are expected to fail. To bypass that, Recommended is the executable below.)
 
 ```bash
 cargo test -- --test-threads=1
